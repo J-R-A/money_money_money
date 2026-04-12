@@ -20,6 +20,7 @@ import sys
 from datetime import date, datetime
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 from notion_client import Client as NotionClient
@@ -50,6 +51,13 @@ VALID_CATEGORIES = [
 ]
 
 SIMILARITY_THRESHOLD = 0.85
+
+CREDIT_CARD_PAYMENT_PATTERNS = [
+    "pagamento cartao de credito",
+    "pagamento cartão de crédito",
+    "pag cartao credito",
+    "vis pagamento",
+]
 
 
 # ─── Folder → Instrument / Account mapping ────────────────────────────────────
@@ -87,7 +95,7 @@ def derive_instrument_account(file_path: str) -> tuple[str, str]:
 
 # ─── Excel Parsing ────────────────────────────────────────────────────────────
 
-def parse_excel(file_path: str) -> list[dict]:
+def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
     """Parse Activobank Excel export and return expense transactions."""
     wb = load_workbook(file_path, data_only=True)
     ws = wb.active
@@ -144,9 +152,19 @@ def parse_excel(file_path: str) -> list[dict]:
         except (ValueError, TypeError):
             continue
 
-        # Filter: skip non-expense rows (positive values = income/returns)
-        if amount >= 0:
-            continue
+        desc_lower = str(desc_val).lower()
+
+        if instrument == "Credit Card":
+            # For credit cards: expenses are positive, negative = card payment (skip)
+            if amount <= 0:
+                continue
+        else:
+            # For bank accounts: expenses are negative, positive = income/return (skip)
+            if amount >= 0:
+                continue
+            # Also skip credit card payment rows (already tracked via credit card file)
+            if any(p in desc_lower for p in CREDIT_CARD_PAYMENT_PATTERNS):
+                continue
 
         # Convert to positive
         amount = abs(amount)
@@ -245,12 +263,21 @@ def fetch_recent_notion_transactions(
             if cat_prop.get("select"):
                 category = cat_prop["select"]["name"]
 
-            results.append({
+            # Extract Notes
+            notes = ""
+            notes_prop = props.get("Notes", {})
+            if notes_prop.get("rich_text"):
+                notes = notes_prop["rich_text"][0]["plain_text"] if notes_prop["rich_text"] else ""
+
+            tx = {
                 "name": name,
                 "date": tx_date,
                 "amount": amount,
                 "category": category,
-            })
+            }
+            if notes:
+                tx["notes"] = notes
+            results.append(tx)
 
         has_more = response.get("has_more", False)
         start_cursor = response.get("next_cursor")
@@ -260,7 +287,7 @@ def fetch_recent_notion_transactions(
 
 def find_similar_category(
     description: str, existing_transactions: list[dict]
-) -> str | None:
+) -> Optional[str]:
     """Find a category from existing transactions with a similar description."""
     best_ratio = 0.0
     best_category = None
@@ -324,6 +351,90 @@ def write_to_notion(
     notion.pages.create(parent={"database_id": db_id}, properties=properties)
 
 
+# ─── Period normalisation ─────────────────────────────────────────────────────
+
+MONTH_NAMES = {
+    "jan": "01", "feb": "02", "mar": "03", "apr": "04",
+    "may": "05", "jun": "06", "jul": "07", "aug": "08",
+    "sep": "09", "oct": "10", "nov": "11", "dec": "12",
+}
+
+INSTRUMENT_FOLDERS = ["bank", "credit_card"]
+ACCOUNT_FOLDERS = ["personal", "shared"]
+
+
+def normalise_period(raw: str) -> Optional[str]:
+    """Convert informal period strings to MM_YY filename stem.
+
+    Accepts: '03_26', '03_2026', 'Mar 2026', 'March 26', 'feb26', '2_26', etc.
+    Returns: 'MM_YY' string or None if unparseable.
+    """
+    import re
+    raw = raw.strip().lower().replace("-", "_").replace("/", "_")
+
+    # Already MM_YY or MM_YYYY
+    m = re.fullmatch(r'(\d{1,2})_(\d{2}(?:\d{2})?)', raw)
+    if m:
+        mm = m.group(1).zfill(2)
+        yy = m.group(2)[-2:]
+        return f"{mm}_{yy}"
+
+    # Named month: 'mar 2026', 'march 26', 'feb26'
+    m = re.match(r'([a-z]{3,})[\s_]*(\d{2,4})', raw)
+    if m:
+        abbr = m.group(1)[:3]
+        mm = MONTH_NAMES.get(abbr)
+        if mm:
+            yy = m.group(2)[-2:]
+            return f"{mm}_{yy}"
+
+    return None
+
+
+# ─── Subcommand: scan ─────────────────────────────────────────────────────────
+
+def cmd_scan(args):
+    """Discover Excel files for a period across account folders."""
+    period = normalise_period(args.period)
+    if not period:
+        print(
+            f"❌ Could not parse period: '{args.period}'. "
+            "Try formats like '03_26', 'Mar 2026', or 'march 26'.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    instrument_filter = (args.instrument or "").lower().replace(" ", "_").replace("credit card", "credit_card")
+    account_filter = (args.account or "").lower()
+
+    results = []
+    for inst in INSTRUMENT_FOLDERS:
+        if instrument_filter and inst != instrument_filter:
+            continue
+        for acct in ACCOUNT_FOLDERS:
+            if account_filter and acct != account_filter:
+                continue
+            candidate = BASE_DIR / "monthly_spend" / inst / acct / f"{period}.xlsx"
+            if candidate.exists():
+                results.append({
+                    "file": str(candidate),
+                    "instrument": {"bank": "Account", "credit_card": "Credit Card"}[inst],
+                    "account": acct.capitalize(),
+                    "period": period,
+                })
+
+    if not results:
+        msg = f"❌ No files found for period '{period}'"
+        if instrument_filter:
+            msg += f" (instrument={instrument_filter})"
+        if account_filter:
+            msg += f" (account={account_filter})"
+        print(msg, file=sys.stderr)
+        sys.exit(1)
+
+    print(json.dumps({"period": period, "found": len(results), "files": results}, indent=2, ensure_ascii=False))
+
+
 # ─── Subcommand: parse ────────────────────────────────────────────────────────
 
 def cmd_parse(args):
@@ -342,7 +453,7 @@ def cmd_parse(args):
         sys.exit(1)
 
     instrument, account = derive_instrument_account(str(path))
-    transactions = parse_excel(str(path))
+    transactions = parse_excel(str(path), instrument=instrument)
 
     output = {
         "file": str(path),
@@ -443,10 +554,8 @@ def cmd_write(args):
         category = tx["category"]
         notes = tx.get("notes", "")
 
-        if category == "Other":
+        if category == "Other" or not category:
             flagged_other += 1
-            if not notes:
-                notes = "Auto-classified as Other — please review"
 
         write_to_notion(
             notion,
@@ -489,6 +598,8 @@ def cmd_write(args):
 
     print(json.dumps(summary, indent=2))
 
+    json_path.unlink()
+
 
 # ─── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -497,6 +608,16 @@ def main():
         description="Monthly Expense Importer — parse, classify (via agent), write to Notion"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # scan
+    p_scan = subparsers.add_parser(
+        "scan",
+        help="Discover Excel files for a period (e.g. '03_26', 'Mar 2026')",
+    )
+    p_scan.add_argument("period", help="Period string, e.g. '03_26', 'Mar 2026', 'march 26'")
+    p_scan.add_argument("--instrument", help="Filter: bank or credit_card", default="")
+    p_scan.add_argument("--account", help="Filter: personal or shared", default="")
+    p_scan.set_defaults(func=cmd_scan)
 
     # parse
     p_parse = subparsers.add_parser(

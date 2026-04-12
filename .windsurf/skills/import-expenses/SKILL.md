@@ -15,58 +15,59 @@ This skill imports transactions from an Activobank Excel export (`.xlsx`), class
 
 ## Execution Steps
 
-### Step 1 — Parse the Excel file
+### Step 1 — Discover files
 
-The user provides a file path to an `.xlsx` file under `monthly_spend/`. Run:
+The user may describe the period informally (e.g. `"Feb 2026"`, `"03_26"`, `"March 26"`) and optionally specify which accounts (e.g. `"bank only"`, `"personal"`, `"all"`). Translate their request into a `scan` call:
 
 ```bash
-python expense_importer.py parse <file_path>
+python expense_importer.py scan "<period>" [--instrument bank|credit_card] [--account personal|shared]
 ```
 
-This outputs JSON to stdout with `file`, `instrument`, `account`, `transaction_count`, and `transactions` (each with `date`, `name`, `amount`). Save the `instrument` and `account` values for later.
+Examples:
+- *"import all accounts for March 2026"* → `python expense_importer.py scan "Mar 2026"`
+- *"import bank only for 03_26"* → `python expense_importer.py scan "03_26" --instrument bank`
+- *"import personal credit card Feb 2026"* → `python expense_importer.py scan "Feb 2026" --instrument credit_card --account personal`
 
-### Step 2 — Fetch Notion context
+The command outputs JSON listing all matching files with their `instrument` and `account`. If no files are found for the given period, tell the user and stop.
+
+### Step 2 — Parse each discovered file
+
+For each file returned by `scan`, run:
+
+```bash
+python expense_importer.py parse <file>
+```
+
+This outputs JSON with `instrument`, `account`, `transaction_count`, and `transactions` (each with `date`, `name`, `amount`). Collect all transactions from all files, keeping `instrument` and `account` per transaction.
+
+### Step 3 — Fetch Notion context
 
 ```bash
 python expense_importer.py fetch-context
 ```
 
-This outputs JSON with the most recent 200 Notion transactions (each with `name`, `date`, `amount`, `category`). Use these for matching in Step 3.
+This outputs JSON with the most recent 200 Notion transactions (each with `name`, `date`, `amount`, `category`). Use these for matching in Step 4.
 
-### Step 3 — Classify each transaction
+### Step 4 — Classify each transaction
 
-For every transaction from Step 1:
+For every transaction collected in Step 2:
 
-**a) Check for an existing match:** Look through the Notion context from Step 2 for a transaction with a very similar `name`. If a strong match exists, reuse its `category`.
+**a) Check for an existing match:** Look through the Notion context from Step 3 for a transaction with a very similar `name`. If a strong match exists, reuse its `category`.
 
-**b) If no match, classify it yourself** using the categories below. The context is a **Portuguese household**, descriptions are in **Portuguese**, currency is **EUR**.
+**b) Before classifying**, check the **Custom Rules** in [`categories.md`](./categories.md). Some transactions must be **skipped entirely** (internal transfers), and known merchants have pre-assigned categories.
 
-| Category | Description |
-|---|---|
-| Housing | Rent, mortgage, condo fees, home insurance, property tax |
-| Utilities | Electricity, water, gas, internet, phone bill |
-| Subscriptions — Productivity | SaaS tools, cloud storage, AI tools, work-related software |
-| Subscriptions — Entertainment | Streaming services, music, gaming, news |
-| Groceries | Supermarkets, food shops, fresh markets |
-| Transport | Fuel, public transport, tolls, parking, car insurance, car maintenance |
-| Childcare | Nursery, babysitter, school fees, children's activities |
-| Eating out | Restaurants, cafes, takeaway, delivery apps |
-| Health | Pharmacy, doctor visits, dentist, health insurance, optician |
-| Shopping | Clothing, footwear, decoration, furniture, household items, appliances |
-| Leisure & hobbies | Sports, cultural events, hobbies, books, toys, travel |
-| Education | Courses, online learning, textbooks, workshops |
-| Other | Anything that doesn't clearly fit the above |
+**c) If no rule or match applies**, classify using the category definitions in [`categories.md`](./categories.md).
 
-**c) If uncertain**, assign `Other` and set `notes` to `"Auto-classified as Other — please review"`. Otherwise `notes` is `""`.
+**d) Set `notes` according to the Notes Rules in [`categories.md`](./categories.md).**
 
-### Step 4 — Create classified JSON
+### Step 5 — Create classified JSON files
 
-Write a file `classified_transactions.json` with this structure:
+Since multiple files may have been parsed, create **one `classified_transactions.json` per source file** (e.g. `classified_bank_personal.json`, `classified_bank_shared.json`), each with:
 
 ```json
 {
-  "instrument": "<from step 1>",
-  "account": "<from step 1>",
+  "instrument": "Account",
+  "account": "Personal",
   "transactions": [
     {
       "date": "2026-03-15",
@@ -79,21 +80,21 @@ Write a file `classified_transactions.json` with this structure:
 }
 ```
 
-Every transaction from Step 1 must appear with `category` and `notes` added.
+### Step 6 — Write each file to Notion
 
-### Step 5 — Write to Notion
+For each classified JSON file:
 
 ```bash
-python expense_importer.py write classified_transactions.json
+python expense_importer.py write <classified_file.json>
 ```
 
 This checks for duplicates automatically and writes new transactions.
 
-### Step 6 — Report
+### Step 7 — Report
 
-Tell the user:
-- How many transactions were **written**
+Tell the user a combined summary across all files:
+- How many transactions were **written** (total)
 - How many were **skipped** (duplicates)
-- How many were **flagged** as "Other" (need manual review)
+- How many were **flagged** as "Other" (need manual review), broken down by file if helpful
 
-If any were flagged as "Other", remind the user to review and correct them in Notion — corrections feed back into future classifications via Step 3a.
+If any were flagged as "Other", remind the user to review and correct them in Notion — corrections feed back into future classifications via Step 4a.
