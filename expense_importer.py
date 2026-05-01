@@ -63,6 +63,26 @@ CREDIT_CARD_PAYMENT_PATTERNS = [
 TABLE_HEADERS = ["date", "name", "amount", "category", "notes"]
 
 
+def _category_slug(category: str) -> str:
+    """Convert a category name to a lowercase underscore slug for YAML keys."""
+    slug = category.lower()
+    slug = re.sub(r"[—–&]", " ", slug)
+    slug = re.sub(r"[^\w\s]", "", slug)
+    slug = re.sub(r"\s+", "_", slug.strip())
+    return slug
+
+
+def _compute_category_totals(transactions: list[dict]) -> dict[str, float]:
+    """Sum transaction amounts by category slug, including all valid categories at zero."""
+    totals = {_category_slug(c): 0.0 for c in VALID_CATEGORIES}
+    for tx in transactions:
+        slug = _category_slug(tx.get("category", "Other") or "Other")
+        amount = tx.get("amount")
+        if isinstance(amount, (int, float)):
+            totals[slug] = round(totals.get(slug, 0.0) + amount, 2)
+    return totals
+
+
 # ─── Folder → Instrument / Account mapping ────────────────────────────────────
 
 def derive_instrument_account(file_path: str) -> tuple[str, str]:
@@ -259,13 +279,17 @@ def _format_markdown_table(transactions: list[dict]) -> str:
 
 def _build_note(year_month: str, instrument: str, account: str, transactions: list[dict]) -> str:
     """Render a complete monthly note with frontmatter and a transaction table."""
-    frontmatter = (
-        f"---\n"
-        f"period: {year_month}\n"
-        f"instrument: {instrument}\n"
-        f"account: {account}\n"
-        f"---\n"
-    )
+    totals = _compute_category_totals(transactions)
+    lines = [
+        "---",
+        f"period: {year_month}",
+        f"instrument: {instrument}",
+        f"account: {account}",
+    ]
+    for slug, total in totals.items():
+        lines.append(f"{slug}: {total}")
+    lines.append("---")
+    frontmatter = "\n".join(lines) + "\n"
     return frontmatter + "\n" + _format_markdown_table(transactions) + "\n"
 
 
