@@ -2,20 +2,20 @@
 """
 Monthly Expense Importer
 
-Reads bank/credit card statements (Excel), fetches Notion context, and writes
-classified transactions to a Notion database.
+Reads bank/credit card statements (Excel), fetches Obsidian context, and writes
+classified transactions as markdown notes to an Obsidian vault.
 
 Subcommands:
+  scan           Discover Excel files for a period
   parse          Parse an Excel file and output transactions as JSON
-  fetch-context  Fetch recent Notion transactions for classification context
-  write          Write agent-classified transactions to Notion
-
-Classification is performed by the Windsurf agent (Cascade), not by an API call.
+  fetch-context  Fetch recent Obsidian transactions for classification context
+  write          Write agent-classified transactions to the Obsidian vault
 """
 
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import date, datetime
 from difflib import SequenceMatcher
@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from notion_client import Client as NotionClient
 from openpyxl import load_workbook
 
 # ─── Configuration ────────────────────────────────────────────────────────────
@@ -31,8 +30,10 @@ from openpyxl import load_workbook
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-NOTION_API_TOKEN = os.getenv("NOTION_API_TOKEN")
-NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID")
+OBSIDIAN_VAULT_PATH = Path(
+    os.getenv("OBSIDIAN_VAULT_PATH", str(Path.home() / "repos" / "viajante_vault"))
+)
+OBSIDIAN_EXPENSES_FOLDER = os.getenv("OBSIDIAN_EXPENSES_FOLDER", "Expenses")
 
 VALID_CATEGORIES = [
     "Housing",
@@ -59,6 +60,8 @@ CREDIT_CARD_PAYMENT_PATTERNS = [
     "vis pagamento",
 ]
 
+TABLE_HEADERS = ["date", "name", "amount", "category", "notes"]
+
 
 # ─── Folder → Instrument / Account mapping ────────────────────────────────────
 
@@ -74,8 +77,8 @@ def derive_instrument_account(file_path: str) -> tuple[str, str]:
             f"File path must be under 'monthly_spend/' directory: {file_path}"
         )
 
-    instrument_folder = parts[idx + 1]  # bank or credit_card
-    account_folder = parts[idx + 2]     # personal or shared
+    instrument_folder = parts[idx + 1]
+    account_folder = parts[idx + 2]
 
     instrument_map = {"bank": "Account", "credit_card": "Credit Card"}
     account_map = {"personal": "Personal", "shared": "Shared"}
@@ -100,7 +103,6 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
     wb = load_workbook(file_path, data_only=True)
     ws = wb.active
 
-    # Find header row by scanning for "Data Valor"
     header_row = None
     col_indices = {}
 
@@ -114,14 +116,11 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
             break
 
     if not header_row:
-        # Fallback: assume headers at row 7, data at row 8
-        # Typical Activobank: col1=Data Lanc., col2=Data Valor, col3=Descrição, col4=Valor
         print("  ⚠ Could not find header row. Using default positions (row 8+).",
               file=sys.stderr)
         header_row = 7
         col_indices = {"Data Valor": 2, "Descrição": 3, "Valor": 4}
     else:
-        # Map column names to indices from the discovered header row
         for col_idx in range(1, ws.max_column + 1):
             cell_value = ws.cell(row=header_row, column=col_idx).value
             if cell_value:
@@ -142,11 +141,9 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
         desc_val = ws.cell(row=row_idx, column=col_indices["Descrição"]).value
         amount_val = ws.cell(row=row_idx, column=col_indices["Valor"]).value
 
-        # Skip empty rows
         if not desc_val or amount_val is None:
             continue
 
-        # Parse amount
         try:
             amount = float(amount_val)
         except (ValueError, TypeError):
@@ -155,21 +152,16 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
         desc_lower = str(desc_val).lower()
 
         if instrument == "Credit Card":
-            # For credit cards: expenses are positive, negative = card payment (skip)
             if amount <= 0:
                 continue
         else:
-            # For bank accounts: expenses are negative, positive = income/return (skip)
             if amount >= 0:
                 continue
-            # Also skip credit card payment rows (already tracked via credit card file)
             if any(p in desc_lower for p in CREDIT_CARD_PAYMENT_PATTERNS):
                 continue
 
-        # Convert to positive
         amount = abs(amount)
 
-        # Parse date
         if isinstance(date_val, datetime):
             parsed_date = date_val.date()
         elif isinstance(date_val, date):
@@ -201,88 +193,132 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
     return transactions
 
 
-# ─── Notion Helpers ───────────────────────────────────────────────────────────
+# ─── Obsidian Helpers ─────────────────────────────────────────────────────────
 
-def _require_notion_config():
-    """Validate Notion configuration is present."""
-    missing = []
-    if not NOTION_API_TOKEN:
-        missing.append("NOTION_API_TOKEN")
-    if not NOTION_DATABASE_ID:
-        missing.append("NOTION_DATABASE_ID")
-    if missing:
-        print(f"❌ Missing configuration: {', '.join(missing)}", file=sys.stderr)
-        print("  Set these in .env or as environment variables.", file=sys.stderr)
-        sys.exit(1)
+def _expenses_dir() -> Path:
+    d = OBSIDIAN_VAULT_PATH / OBSIDIAN_EXPENSES_FOLDER
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def fetch_recent_notion_transactions(
-    notion: NotionClient, db_id: str, limit: int = 200
-) -> list[dict]:
-    """Fetch the most recent transactions from the Notion database."""
-    results = []
-    has_more = True
-    start_cursor = None
+def _monthly_note_path(year_month: str, instrument: str, account: str) -> Path:
+    """Return the path for a monthly expense note, e.g. 2026-03_Account_Personal.md"""
+    filename = f"{year_month}_{instrument.replace(' ', '_')}_{account}.md"
+    return _expenses_dir() / filename
 
-    while has_more and len(results) < limit:
-        page_size = min(100, limit - len(results))
-        query_params = {
-            "database_id": db_id,
-            "page_size": page_size,
-            "sorts": [{"property": "Date", "direction": "descending"}],
-        }
-        if start_cursor:
-            query_params["start_cursor"] = start_cursor
 
-        response = notion.databases.query(**query_params)
+def _parse_markdown_table(content: str) -> list[dict]:
+    """Extract transaction rows from the markdown table in a monthly note."""
+    transactions = []
+    headers = None
 
-        for page in response["results"]:
-            props = page["properties"]
-
-            # Extract Name (title)
-            name = ""
-            title_prop = props.get("Name", {})
-            if title_prop.get("title"):
-                name = title_prop["title"][0]["plain_text"] if title_prop["title"] else ""
-
-            # Extract Date
-            tx_date = None
-            date_prop = props.get("Date", {})
-            if date_prop.get("date"):
-                tx_date = date_prop["date"]["start"]
-
-            # Extract Amount
+    for line in content.splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.split("|")[1:-1]]
+        if headers is None:
+            headers = cells
+            continue
+        if all(set(c) <= set("- ") for c in cells):
+            continue
+        if len(cells) != len(headers):
+            continue
+        row = dict(zip(headers, cells))
+        try:
+            amount = float(row.get("amount", ""))
+        except ValueError:
             amount = None
-            amount_prop = props.get("Amount", {})
-            if amount_prop.get("number") is not None:
-                amount = amount_prop["number"]
+        transactions.append({
+            "name": row.get("name", ""),
+            "date": row.get("date", ""),
+            "amount": amount,
+            "category": row.get("category", ""),
+            "notes": row.get("notes", ""),
+        })
 
-            # Extract Category
-            category = None
-            cat_prop = props.get("Category", {})
-            if cat_prop.get("select"):
-                category = cat_prop["select"]["name"]
+    return transactions
 
-            # Extract Notes
-            notes = ""
-            notes_prop = props.get("Notes", {})
-            if notes_prop.get("rich_text"):
-                notes = notes_prop["rich_text"][0]["plain_text"] if notes_prop["rich_text"] else ""
 
-            tx = {
-                "name": name,
-                "date": tx_date,
-                "amount": amount,
-                "category": category,
-            }
-            if notes:
-                tx["notes"] = notes
-            results.append(tx)
+def _format_markdown_table(transactions: list[dict]) -> str:
+    """Render a list of transaction dicts as a markdown table."""
+    sep = "| " + " | ".join("---" for _ in TABLE_HEADERS) + " |"
+    header = "| " + " | ".join(TABLE_HEADERS) + " |"
+    rows = [header, sep]
+    for tx in transactions:
+        cells = [
+            str(tx.get("date", "")),
+            str(tx.get("name", "")),
+            str(tx.get("amount", "")),
+            str(tx.get("category", "")),
+            str(tx.get("notes", "")),
+        ]
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows)
 
-        has_more = response.get("has_more", False)
-        start_cursor = response.get("next_cursor")
 
-    return results
+def _build_note(year_month: str, instrument: str, account: str, transactions: list[dict]) -> str:
+    """Render a complete monthly note with frontmatter and a transaction table."""
+    frontmatter = (
+        f"---\n"
+        f"period: {year_month}\n"
+        f"instrument: {instrument}\n"
+        f"account: {account}\n"
+        f"---\n"
+    )
+    return frontmatter + "\n" + _format_markdown_table(transactions) + "\n"
+
+
+def write_monthly_note(
+    year_month: str,
+    instrument: str,
+    account: str,
+    new_transactions: list[dict],
+) -> tuple[int, int]:
+    """Write new transactions into the monthly note, skipping duplicates.
+
+    Returns (written_count, duplicate_count).
+    """
+    path = _monthly_note_path(year_month, instrument, account)
+
+    existing = []
+    if path.exists():
+        existing = _parse_markdown_table(path.read_text(encoding="utf-8"))
+
+    written = 0
+    skipped = 0
+    to_add = []
+
+    for tx in new_transactions:
+        if check_duplicate(existing + to_add, tx["date"], tx["amount"], tx["name"]):
+            skipped += 1
+        else:
+            to_add.append(tx)
+            written += 1
+
+    if to_add:
+        all_transactions = existing + to_add
+        path.write_text(_build_note(year_month, instrument, account, all_transactions), encoding="utf-8")
+
+    return written, skipped
+
+
+def fetch_recent_obsidian_transactions(limit: int = 200) -> list[dict]:
+    """Read recent expense notes from the Obsidian vault and return transaction dicts."""
+    folder = _expenses_dir()
+    md_files = sorted(folder.glob("*.md"), key=lambda p: p.name, reverse=True)
+
+    results = []
+    for md_file in md_files:
+        if len(results) >= limit:
+            break
+        try:
+            content = md_file.read_text(encoding="utf-8")
+            results.extend(_parse_markdown_table(content))
+        except Exception:
+            continue
+
+    return results[:limit]
 
 
 def find_similar_category(
@@ -324,33 +360,6 @@ def check_duplicate(
     return False
 
 
-def write_to_notion(
-    notion: NotionClient,
-    db_id: str,
-    name: str,
-    tx_date_str: str,
-    amount: float,
-    category: str,
-    account: str,
-    instrument: str,
-    notes: str = "",
-) -> None:
-    """Write a single transaction as a new page in the Notion database."""
-    properties = {
-        "Name": {"title": [{"text": {"content": name}}]},
-        "Date": {"date": {"start": tx_date_str}},
-        "Amount": {"number": amount},
-        "Category": {"select": {"name": category}},
-        "Account": {"select": {"name": account}},
-        "Instrument": {"select": {"name": instrument}},
-    }
-
-    if notes:
-        properties["Notes"] = {"rich_text": [{"text": {"content": notes}}]}
-
-    notion.pages.create(parent={"database_id": db_id}, properties=properties)
-
-
 # ─── Period normalisation ─────────────────────────────────────────────────────
 
 MONTH_NAMES = {
@@ -369,17 +378,14 @@ def normalise_period(raw: str) -> Optional[str]:
     Accepts: '03_26', '03_2026', 'Mar 2026', 'March 26', 'feb26', '2_26', etc.
     Returns: 'MM_YY' string or None if unparseable.
     """
-    import re
     raw = raw.strip().lower().replace("-", "_").replace("/", "_")
 
-    # Already MM_YY or MM_YYYY
     m = re.fullmatch(r'(\d{1,2})_(\d{2}(?:\d{2})?)', raw)
     if m:
         mm = m.group(1).zfill(2)
         yy = m.group(2)[-2:]
         return f"{mm}_{yy}"
 
-    # Named month: 'mar 2026', 'march 26', 'feb26'
     m = re.match(r'([a-z]{3,})[\s_]*(\d{2,4})', raw)
     if m:
         abbr = m.group(1)[:3]
@@ -469,10 +475,8 @@ def cmd_parse(args):
 # ─── Subcommand: fetch-context ───────────────────────────────────────────────
 
 def cmd_fetch_context(args):
-    """Fetch recent Notion transactions and output JSON."""
-    _require_notion_config()
-    notion = NotionClient(auth=NOTION_API_TOKEN)
-    existing = fetch_recent_notion_transactions(notion, NOTION_DATABASE_ID, limit=200)
+    """Fetch recent Obsidian transactions and output JSON."""
+    existing = fetch_recent_obsidian_transactions(limit=200)
 
     output = {
         "existing_count": len(existing),
@@ -485,7 +489,7 @@ def cmd_fetch_context(args):
 # ─── Subcommand: write ───────────────────────────────────────────────────────
 
 def cmd_write(args):
-    """Read a classified-transactions JSON file and write to Notion.
+    """Read a classified-transactions JSON and write to monthly notes in the Obsidian vault.
 
     Expected JSON format:
     {
@@ -503,8 +507,6 @@ def cmd_write(args):
       ]
     }
     """
-    _require_notion_config()
-
     json_path = Path(args.classified_json)
     if not json_path.is_absolute():
         json_path = BASE_DIR / json_path
@@ -521,7 +523,6 @@ def cmd_write(args):
     account = data["account"]
     transactions = data["transactions"]
 
-    # Validate categories
     for tx in transactions:
         cat = tx.get("category", "")
         if cat not in VALID_CATEGORIES:
@@ -530,70 +531,36 @@ def cmd_write(args):
             tx["category"] = "Other"
             tx["notes"] = tx.get("notes", "") or "Auto-classified as Other — please review"
 
-    # Fetch existing for duplicate checking
-    notion = NotionClient(auth=NOTION_API_TOKEN)
-    print("🔍 Fetching existing transactions for duplicate check...", file=sys.stderr)
-    existing = fetch_recent_notion_transactions(notion, NOTION_DATABASE_ID, limit=200)
+    # Group by year-month so each month gets one note
+    by_month: dict[str, list[dict]] = {}
+    for tx in transactions:
+        year_month = tx["date"][:7]  # "YYYY-MM"
+        by_month.setdefault(year_month, []).append(tx)
 
-    written = 0
-    skipped_duplicates = 0
-    flagged_other = 0
+    total_written = 0
+    total_duplicates = 0
+    total_flagged = sum(1 for tx in transactions if not tx.get("category") or tx["category"] == "Other")
 
-    print(f"\n📝 Writing {len(transactions)} transactions to Notion...\n", file=sys.stderr)
+    for year_month, month_txs in sorted(by_month.items()):
+        print(f"\n📝 {year_month} — {instrument} / {account} ({len(month_txs)} transactions)",
+              file=sys.stderr)
+        written, dupes = write_monthly_note(year_month, instrument, account, month_txs)
+        total_written += written
+        total_duplicates += dupes
+        print(f"   Written: {written}  Duplicates: {dupes}", file=sys.stderr)
 
-    for i, tx in enumerate(transactions, 1):
-        label = tx["name"][:50]
-        prefix = f"  [{i:3d}/{len(transactions)}] {label:50s}"
-
-        # Check duplicate
-        if check_duplicate(existing, tx["date"], tx["amount"], tx["name"]):
-            print(f"{prefix} → SKIPPED (duplicate)", file=sys.stderr)
-            skipped_duplicates += 1
-            continue
-
-        category = tx["category"]
-        notes = tx.get("notes", "")
-
-        if category == "Other" or not category:
-            flagged_other += 1
-
-        write_to_notion(
-            notion,
-            NOTION_DATABASE_ID,
-            name=tx["name"],
-            tx_date_str=tx["date"],
-            amount=tx["amount"],
-            category=category,
-            account=account,
-            instrument=instrument,
-            notes=notes,
-        )
-
-        print(f"{prefix} → {category}", file=sys.stderr)
-
-        # Track for duplicate detection within the same batch
-        existing.append({
-            "name": tx["name"],
-            "date": tx["date"],
-            "amount": tx["amount"],
-            "category": category,
-        })
-
-        written += 1
-
-    # Summary (to stdout as JSON for the agent to read)
     summary = {
-        "written": written,
-        "duplicates": skipped_duplicates,
-        "flagged_other": flagged_other,
+        "written": total_written,
+        "duplicates": total_duplicates,
+        "flagged_other": total_flagged,
         "total": len(transactions),
     }
 
     print(f"\n{'=' * 60}", file=sys.stderr)
     print(f"✅ Done!", file=sys.stderr)
-    print(f"   Written:    {written}", file=sys.stderr)
-    print(f"   Duplicates: {skipped_duplicates}", file=sys.stderr)
-    print(f"   Flagged:    {flagged_other} (classified as Other)", file=sys.stderr)
+    print(f"   Written:    {total_written}", file=sys.stderr)
+    print(f"   Duplicates: {total_duplicates}", file=sys.stderr)
+    print(f"   Flagged:    {total_flagged} (classified as Other)", file=sys.stderr)
     print(f"{'=' * 60}\n", file=sys.stderr)
 
     print(json.dumps(summary, indent=2))
@@ -605,11 +572,10 @@ def cmd_write(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Monthly Expense Importer — parse, classify (via agent), write to Notion"
+        description="Monthly Expense Importer — parse, classify (via agent), write to Obsidian"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # scan
     p_scan = subparsers.add_parser(
         "scan",
         help="Discover Excel files for a period (e.g. '03_26', 'Mar 2026')",
@@ -619,7 +585,6 @@ def main():
     p_scan.add_argument("--account", help="Filter: personal or shared", default="")
     p_scan.set_defaults(func=cmd_scan)
 
-    # parse
     p_parse = subparsers.add_parser(
         "parse",
         help="Parse an Excel file and output transactions as JSON",
@@ -627,17 +592,15 @@ def main():
     p_parse.add_argument("file_path", help="Path to the .xlsx file")
     p_parse.set_defaults(func=cmd_parse)
 
-    # fetch-context
     p_fetch = subparsers.add_parser(
         "fetch-context",
-        help="Fetch recent Notion transactions for classification context",
+        help="Fetch recent Obsidian transactions for classification context",
     )
     p_fetch.set_defaults(func=cmd_fetch_context)
 
-    # write
     p_write = subparsers.add_parser(
         "write",
-        help="Write classified transactions to Notion from a JSON file",
+        help="Write classified transactions to the Obsidian vault from a JSON file",
     )
     p_write.add_argument(
         "classified_json",
