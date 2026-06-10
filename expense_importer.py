@@ -204,12 +204,85 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
 
 # ─── PDF Parsing ──────────────────────────────────────────────────────────────
 
+def _parse_pdf_cc(lines: list[str]) -> list[dict]:
+    """Parse an Activobank credit card PDF statement.
+
+    Format: full YYYY/MM/DD dates, Débito/Crédito columns, no running balance.
+    Balance check uses 'Total a Pagar' from the statement summary.
+    """
+    NUMBER_RE = re.compile(r'\d{1,3}(?: \d{3})*\.\d{2}')
+    DATE_RE = re.compile(r'^(\d{4}/\d{2}/\d{2})\s+(\d{4}/\d{2}/\d{2})\s+(.*)')
+
+    # Find "Total a Pagar" for reconciliation
+    total_a_pagar = None
+    for line in lines:
+        if "Total a Pagar" in line:
+            nums = NUMBER_RE.findall(line)
+            if nums:
+                total_a_pagar = float(nums[-1].replace(" ", ""))
+                break
+
+    in_transactions = False
+    transactions = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if "DETALHE DOS MOVIMENTOS" in stripped:
+            in_transactions = True
+            continue
+
+        if not in_transactions:
+            continue
+
+        m = DATE_RE.match(stripped)
+        if not m:
+            continue
+
+        value_date = m.group(2).replace("/", "-")  # YYYY-MM-DD
+        rest = m.group(3).strip()
+
+        nums = NUMBER_RE.findall(rest)
+        if not nums:
+            continue
+
+        amount = float(nums[-1].replace(" ", ""))
+
+        last_num = list(NUMBER_RE.finditer(rest))[-1]
+        desc = re.sub(r'\s+', ' ', rest[:last_num.start()]).strip()
+        if not desc:
+            continue
+
+        if any(p in desc.lower() for p in CREDIT_CARD_PAYMENT_PATTERNS):
+            continue
+
+        transactions.append({
+            "date": value_date,
+            "name": desc,
+            "amount": round(amount, 2),
+        })
+
+    if total_a_pagar is not None:
+        parsed_total = round(sum(t["amount"] for t in transactions), 2)
+        if abs(parsed_total - total_a_pagar) > 0.01:
+            print(
+                f"  ⚠ Balance mismatch: parsed total €{parsed_total:.2f} "
+                f"≠ Total a Pagar €{total_a_pagar:.2f}. Some transactions may be missing.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  ✓ Balance reconciled: €{total_a_pagar:.2f}", file=sys.stderr)
+
+    return transactions
+
+
 def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
     """Parse Activobank PDF statement and return expense transactions.
 
-    Uses pdftotext -layout to preserve column positions. Sign is determined
-    from the running balance delta: balance decreases = debit (expense),
-    balance increases = credit (skip).
+    Dispatches to the bank-account or credit-card parser based on instrument.
+    Both use pdftotext -layout to preserve column positions.
     """
     try:
         result = subprocess.run(
@@ -220,6 +293,11 @@ def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
         raise RuntimeError("pdftotext not found. Install poppler: brew install poppler")
 
     lines = result.stdout.splitlines()
+
+    if instrument == "Credit Card":
+        return _parse_pdf_cc(lines)
+
+    # ── Bank account statement ────────────────────────────────────────────────
 
     # Year from "EXTRATO DE YYYY/MM/DD A ..."
     year = None
