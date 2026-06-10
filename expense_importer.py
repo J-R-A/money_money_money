@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -198,6 +199,102 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
         })
 
     wb.close()
+    return transactions
+
+
+# ─── PDF Parsing ──────────────────────────────────────────────────────────────
+
+def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
+    """Parse Activobank PDF statement and return expense transactions.
+
+    Uses pdftotext -layout to preserve column positions. Sign is determined
+    from the running balance delta: balance decreases = debit (expense),
+    balance increases = credit (skip).
+    """
+    try:
+        result = subprocess.run(
+            ["pdftotext", "-layout", file_path, "-"],
+            capture_output=True, text=True, check=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("pdftotext not found. Install poppler: brew install poppler")
+
+    lines = result.stdout.splitlines()
+
+    # Year from "EXTRATO DE YYYY/MM/DD A ..."
+    year = None
+    for line in lines:
+        m = re.search(r'EXTRATO DE (\d{4})/\d{2}/\d{2}', line)
+        if m:
+            year = m.group(1)
+            break
+    if not year:
+        raise ValueError("Could not find 'EXTRATO DE YYYY/MM/DD' in PDF")
+
+    NUMBER_RE = re.compile(r'\d{1,3}(?: \d{3})*\.\d{2}')
+    DATE_RE = re.compile(r'^(\d{1,2})\.(\d{2})\s+(\d{1,2})\.(\d{2})\s+(.*)')
+    STOP_MARKERS = {"SALDO FINAL", "SALDO DISPONIVEL", "ULTRAPASSAGEM"}
+    SKIP_MARKERS = {"A TRANSPORTAR", "TRANSPORTE"}
+
+    in_transactions = False
+    prev_balance = None
+    transactions = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if "SALDO INICIAL" in stripped:
+            nums = NUMBER_RE.findall(stripped)
+            if nums:
+                prev_balance = float(nums[-1].replace(" ", ""))
+            in_transactions = True
+            continue
+
+        if not in_transactions:
+            continue
+
+        if any(m in stripped for m in STOP_MARKERS):
+            break
+        if any(m in stripped for m in SKIP_MARKERS):
+            continue
+
+        m = DATE_RE.match(stripped)
+        if not m:
+            continue
+
+        value_month = int(m.group(3))
+        value_day = int(m.group(4))
+        rest = m.group(5)
+
+        nums = NUMBER_RE.findall(rest)
+        if len(nums) < 2:
+            continue
+
+        new_balance = float(nums[-1].replace(" ", ""))
+        amount = float(nums[-2].replace(" ", ""))
+
+        is_credit = prev_balance is not None and round(new_balance - prev_balance, 2) > 0
+        prev_balance = new_balance
+
+        if is_credit:
+            continue
+
+        first_num = NUMBER_RE.search(rest)
+        desc = re.sub(r'\s+', ' ', rest[:first_num.start()]).strip() if first_num else rest.strip()
+        if not desc:
+            continue
+
+        if any(p in desc.lower() for p in CREDIT_CARD_PAYMENT_PATTERNS):
+            continue
+
+        transactions.append({
+            "date": date(int(year), value_month, value_day).isoformat(),
+            "name": desc,
+            "amount": round(amount, 2),
+        })
+
     return transactions
 
 
@@ -414,14 +511,16 @@ def cmd_scan(args):
             if account_filter and acct != account_filter:
                 continue
             for stem in [period, f"{period}_cr"]:
-                candidate = BASE_DIR / "monthly_spend" / inst / acct / f"{stem}.xlsx"
-                if candidate.exists():
-                    results.append({
-                        "file": str(candidate),
-                        "instrument": {"bank": "Account", "credit_card": "Credit Card"}[inst],
-                        "account": acct.capitalize(),
-                        "period": period,
-                    })
+                exts = [".xlsx", ".pdf"] if stem == period else [".xlsx"]
+                for ext in exts:
+                    candidate = BASE_DIR / "monthly_spend" / inst / acct / f"{stem}{ext}"
+                    if candidate.exists():
+                        results.append({
+                            "file": str(candidate),
+                            "instrument": {"bank": "Account", "credit_card": "Credit Card"}[inst],
+                            "account": acct.capitalize(),
+                            "period": period,
+                        })
 
     if not results:
         msg = f"❌ No files found for period '{period}'"
@@ -448,12 +547,18 @@ def cmd_parse(args):
     if not path.exists():
         print(f"❌ File not found: {path}", file=sys.stderr)
         sys.exit(1)
-    if path.suffix.lower() != ".xlsx":
-        print(f"❌ Expected .xlsx file, got: {path.suffix}", file=sys.stderr)
+
+    suffix = path.suffix.lower()
+    if suffix not in (".xlsx", ".pdf"):
+        print(f"❌ Expected .xlsx or .pdf file, got: {path.suffix}", file=sys.stderr)
         sys.exit(1)
 
     instrument, account = derive_instrument_account(str(path))
-    transactions = parse_excel(str(path), instrument=instrument)
+
+    if suffix == ".pdf":
+        transactions = parse_pdf(str(path), instrument=instrument)
+    else:
+        transactions = parse_excel(str(path), instrument=instrument)
 
     output = {
         "file": str(path),
