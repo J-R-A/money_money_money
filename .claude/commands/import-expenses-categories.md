@@ -14,7 +14,7 @@ Context: **Portuguese household**, descriptions in **Portuguese**, currency **EU
 | Transport | Fuel, public transport, tolls, parking, car insurance, car maintenance |
 | Childcare | Nursery, babysitter, school fees, children's activities |
 | Eating out | Restaurants, cafes, takeaway, delivery apps |
-| Health | Pharmacy, doctor visits, dentist, health insurance, optician |
+| Health & Care | Pharmacy, doctor visits, dentist, health insurance, optician, hairdresser, barber, grooming |
 | Shopping | Clothing, footwear, decoration, furniture, household items, appliances |
 | Leisure & hobbies | Sports, cultural events, hobbies, books, toys, travel |
 | Education | Courses, online learning, textbooks, workshops |
@@ -30,11 +30,23 @@ Context: **Portuguese household**, descriptions in **Portuguese**, currency **EU
 
 ## Custom Rules
 
-These rules take priority over category matching and Notion context.
+These rules take priority over category matching and Obsidian context.
+
+### International bank fees — inherit category from associated transaction
+
+`CUSTO DE SERVICO INTERNACIONAL` and `IMPOSTO DO SELO` are fees the bank attaches to foreign-currency purchases. They always appear immediately after the transaction they belong to in the statement. Classify them with the **same category as the preceding foreign transaction**, not as Other.
+
+Example: if `COMPRA 8761 UBER TRIP HELPUBERCOM` is Transport, the `CUSTO DE SERVICO INTERNACIONAL` and `IMPOSTO DO SELO` rows that follow it are also Transport.
+
+### Classify as Health & Care — personal care
+
+The following merchant types are always **Health & Care**, regardless of name ambiguity:
+
+- Hairdressers, barbers, grooming salons (e.g. `T-OFF MEN S GROOMING`, `CABELEIREIRO`, `HAIRDRESSER`)
 
 ### Skip entirely — internal transfers
 
-The following transactions are movements between personal accounts and must be **excluded from the classified JSON entirely** (do not write them to Notion):
+The following transactions are movements between personal accounts and must be **excluded from the classified JSON entirely** (do not write them to Obsidian):
 
 - `TRF P/ Conta Casa` — transfer to shared house account
 - `TRF P/ JOAO RUI ALVES ANDRADE AFONSO` — rent/internal transfer

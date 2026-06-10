@@ -1,4 +1,4 @@
-Import monthly bank/credit card expenses from Activobank Excel exports into Notion. Classifies each transaction and writes results with duplicate prevention.
+Import monthly bank/credit card expenses from Activobank Excel exports into the Obsidian vault. Classifies each transaction and writes results with duplicate prevention.
 
 The user's request is: $ARGUMENTS
 
@@ -29,23 +29,23 @@ source money_env/bin/activate && python expense_importer.py parse <file>
 
 Collect all transactions, keeping `instrument` and `account` per transaction.
 
-## Step 3 — Fetch Notion context
+## Step 3 — Fetch Obsidian context
 
 ```bash
 source money_env/bin/activate && python expense_importer.py fetch-context
 ```
 
-Use the returned 200 transactions for category matching in Step 4.
+Returns a deduplicated list of `{name, category}` pairs — one entry per unique merchant, using the most recent categorisation. Use this for name-matching in Step 4.
 
 ## Step 4 — Classify each transaction
 
-Read the classification rules from `.windsurf/skills/import-expenses/categories.md` before starting.
+Read the classification rules from `.claude/commands/import-expenses-categories.md` before starting.
 
 For each transaction:
 
-**a) Custom Rules first** — check categories.md Custom Rules. Transactions matching the "skip entirely" list must be excluded from the output JSON completely (do not write them to Notion).
+**a) Custom Rules first** — check categories.md Custom Rules. Transactions matching the "skip entirely" list must be excluded from the output JSON completely (do not write them to Obsidian).
 
-**b) Notion context match** — if a transaction in the context has a very similar `name`, reuse its `category`.
+**b) Obsidian context match** — if a transaction in the context has a very similar `name`, reuse its `category`.
 
 **c) Category definitions** — if no match, classify using the category table in categories.md.
 
@@ -53,7 +53,7 @@ For each transaction:
 
 ## Step 5 — Create classified JSON files
 
-One file per source file (e.g. `classified_bank_personal.json`):
+One file per source file. Name each JSON after the source file's stem to avoid collisions (e.g. `02_26.xlsx` → `classified_02_26_account_shared.json`; `02_26_cr.xlsx` → `classified_02_26_cr_account_shared.json`):
 
 ```json
 {
@@ -71,7 +71,7 @@ One file per source file (e.g. `classified_bank_personal.json`):
 }
 ```
 
-## Step 6 — Write to Notion
+## Step 6 — Write to Obsidian
 
 For each classified JSON file:
 
@@ -84,6 +84,6 @@ source money_env/bin/activate && python expense_importer.py write <classified_fi
 Give the user a combined summary:
 - Transactions **written**
 - Transactions **skipped** (duplicates)
-- Transactions **flagged** as "Other" (need manual review in Notion)
+- Transactions **flagged** as "Other" (need manual review in Obsidian)
 
-If any were flagged as "Other", remind the user that correcting them in Notion feeds back into future auto-classification.
+If any were flagged as "Other", remind the user that correcting them in Obsidian feeds back into future auto-classification.

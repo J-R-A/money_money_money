@@ -18,7 +18,6 @@ import os
 import re
 import sys
 from datetime import date, datetime
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
@@ -33,7 +32,7 @@ load_dotenv(BASE_DIR / ".env")
 OBSIDIAN_VAULT_PATH = Path(
     os.getenv("OBSIDIAN_VAULT_PATH", str(Path.home() / "repos" / "viajante_vault"))
 )
-OBSIDIAN_EXPENSES_FOLDER = os.getenv("OBSIDIAN_EXPENSES_FOLDER", "Expenses")
+OBSIDIAN_EXPENSES_FOLDER = os.getenv("OBSIDIAN_EXPENSES_FOLDER", "02-Personal/Areas/PFM/Expenses")
 
 VALID_CATEGORIES = [
     "Housing",
@@ -44,14 +43,12 @@ VALID_CATEGORIES = [
     "Transport",
     "Childcare",
     "Eating out",
-    "Health",
+    "Health & Care",
     "Shopping",
     "Leisure & hobbies",
     "Education",
     "Other",
 ]
-
-SIMILARITY_THRESHOLD = 0.85
 
 CREDIT_CARD_PAYMENT_PATTERNS = [
     "pagamento cartao de credito",
@@ -61,26 +58,6 @@ CREDIT_CARD_PAYMENT_PATTERNS = [
 ]
 
 TABLE_HEADERS = ["date", "name", "amount", "category", "notes"]
-
-
-def _category_slug(category: str) -> str:
-    """Convert a category name to a lowercase underscore slug for YAML keys."""
-    slug = category.lower()
-    slug = re.sub(r"[—–&]", " ", slug)
-    slug = re.sub(r"[^\w\s]", "", slug)
-    slug = re.sub(r"\s+", "_", slug.strip())
-    return slug
-
-
-def _compute_category_totals(transactions: list[dict]) -> dict[str, float]:
-    """Sum transaction amounts by category slug, including all valid categories at zero."""
-    totals = {_category_slug(c): 0.0 for c in VALID_CATEGORIES}
-    for tx in transactions:
-        slug = _category_slug(tx.get("category", "Other") or "Other")
-        amount = tx.get("amount")
-        if isinstance(amount, (int, float)):
-            totals[slug] = round(totals.get(slug, 0.0) + amount, 2)
-    return totals
 
 
 # ─── Folder → Instrument / Account mapping ────────────────────────────────────
@@ -126,10 +103,14 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
     header_row = None
     col_indices = {}
 
+    # Recognise either format's anchor column as the header trigger
+    HEADER_ANCHORS = {"Data Valor", "Estabelecimento"}
+    ALL_KNOWN_COLS = {"Data Valor", "Descrição", "Valor", "Data", "Estabelecimento", "Valor (€)"}
+
     for row_idx in range(1, min(ws.max_row + 1, 15)):
         for col_idx in range(1, ws.max_column + 1):
             cell_value = ws.cell(row=row_idx, column=col_idx).value
-            if cell_value and str(cell_value).strip() == "Data Valor":
+            if cell_value and str(cell_value).strip() in HEADER_ANCHORS:
                 header_row = row_idx
                 break
         if header_row:
@@ -145,10 +126,17 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
             cell_value = ws.cell(row=header_row, column=col_idx).value
             if cell_value:
                 col_name = str(cell_value).strip()
-                if col_name in ("Data Valor", "Descrição", "Valor"):
+                if col_name in ALL_KNOWN_COLS:
                     col_indices[col_name] = col_idx
 
-    required = {"Data Valor", "Descrição", "Valor"}
+    # Pluxee meal card format has "Estabelecimento"; otherwise standard Activobank
+    if "Estabelecimento" in col_indices:
+        date_key, desc_key, amount_key = "Data", "Estabelecimento", "Valor (€)"
+        required = {"Data", "Estabelecimento", "Valor (€)"}
+    else:
+        date_key, desc_key, amount_key = "Data Valor", "Descrição", "Valor"
+        required = {"Data Valor", "Descrição", "Valor"}
+
     missing = required - set(col_indices.keys())
     if missing:
         raise ValueError(f"Missing required columns in Excel: {missing}")
@@ -157,9 +145,9 @@ def parse_excel(file_path: str, instrument: str = "") -> list[dict]:
     data_start = header_row + 1
 
     for row_idx in range(data_start, ws.max_row + 1):
-        date_val = ws.cell(row=row_idx, column=col_indices["Data Valor"]).value
-        desc_val = ws.cell(row=row_idx, column=col_indices["Descrição"]).value
-        amount_val = ws.cell(row=row_idx, column=col_indices["Valor"]).value
+        date_val = ws.cell(row=row_idx, column=col_indices[date_key]).value
+        desc_val = ws.cell(row=row_idx, column=col_indices[desc_key]).value
+        amount_val = ws.cell(row=row_idx, column=col_indices[amount_key]).value
 
         if not desc_val or amount_val is None:
             continue
@@ -279,17 +267,13 @@ def _format_markdown_table(transactions: list[dict]) -> str:
 
 def _build_note(year_month: str, instrument: str, account: str, transactions: list[dict]) -> str:
     """Render a complete monthly note with frontmatter and a transaction table."""
-    totals = _compute_category_totals(transactions)
-    lines = [
-        "---",
-        f"period: {year_month}",
-        f"instrument: {instrument}",
-        f"account: {account}",
-    ]
-    for slug, total in totals.items():
-        lines.append(f"{slug}: {total}")
-    lines.append("---")
-    frontmatter = "\n".join(lines) + "\n"
+    frontmatter = (
+        f"---\n"
+        f"period: {year_month}\n"
+        f"instrument: {instrument}\n"
+        f"account: {account}\n"
+        f"---\n"
+    )
     return frontmatter + "\n" + _format_markdown_table(transactions) + "\n"
 
 
@@ -321,49 +305,34 @@ def write_monthly_note(
             written += 1
 
     if to_add:
-        all_transactions = existing + to_add
+        all_transactions = sorted(existing + to_add, key=lambda t: t["date"])
         path.write_text(_build_note(year_month, instrument, account, all_transactions), encoding="utf-8")
 
     return written, skipped
 
 
-def fetch_recent_obsidian_transactions(limit: int = 200) -> list[dict]:
-    """Read recent expense notes from the Obsidian vault and return transaction dicts."""
+def fetch_merchant_categories() -> list[dict]:
+    """Read all expense notes and return one {name, category} entry per unique merchant.
+
+    Files are read most-recent-first so the first occurrence of each merchant name
+    is always the most recently used categorisation.
+    """
     folder = _expenses_dir()
     md_files = sorted(folder.glob("*.md"), key=lambda p: p.name, reverse=True)
 
-    results = []
+    seen: dict[str, str] = {}
     for md_file in md_files:
-        if len(results) >= limit:
-            break
         try:
             content = md_file.read_text(encoding="utf-8")
-            results.extend(_parse_markdown_table(content))
+            for tx in _parse_markdown_table(content):
+                name = tx.get("name", "").strip()
+                category = tx.get("category", "").strip()
+                if name and category and name not in seen:
+                    seen[name] = category
         except Exception:
             continue
 
-    return results[:limit]
-
-
-def find_similar_category(
-    description: str, existing_transactions: list[dict]
-) -> Optional[str]:
-    """Find a category from existing transactions with a similar description."""
-    best_ratio = 0.0
-    best_category = None
-    desc_lower = description.lower()
-
-    for tx in existing_transactions:
-        if not tx.get("name") or not tx.get("category"):
-            continue
-        ratio = SequenceMatcher(None, desc_lower, tx["name"].lower()).ratio()
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_category = tx["category"]
-
-    if best_ratio >= SIMILARITY_THRESHOLD:
-        return best_category
-    return None
+    return [{"name": name, "category": category} for name, category in seen.items()]
 
 
 def check_duplicate(
@@ -434,7 +403,7 @@ def cmd_scan(args):
         )
         sys.exit(1)
 
-    instrument_filter = (args.instrument or "").lower().replace(" ", "_").replace("credit card", "credit_card")
+    instrument_filter = (args.instrument or "").lower().replace(" ", "_")
     account_filter = (args.account or "").lower()
 
     results = []
@@ -444,14 +413,15 @@ def cmd_scan(args):
         for acct in ACCOUNT_FOLDERS:
             if account_filter and acct != account_filter:
                 continue
-            candidate = BASE_DIR / "monthly_spend" / inst / acct / f"{period}.xlsx"
-            if candidate.exists():
-                results.append({
-                    "file": str(candidate),
-                    "instrument": {"bank": "Account", "credit_card": "Credit Card"}[inst],
-                    "account": acct.capitalize(),
-                    "period": period,
-                })
+            for stem in [period, f"{period}_cr"]:
+                candidate = BASE_DIR / "monthly_spend" / inst / acct / f"{stem}.xlsx"
+                if candidate.exists():
+                    results.append({
+                        "file": str(candidate),
+                        "instrument": {"bank": "Account", "credit_card": "Credit Card"}[inst],
+                        "account": acct.capitalize(),
+                        "period": period,
+                    })
 
     if not results:
         msg = f"❌ No files found for period '{period}'"
@@ -499,12 +469,12 @@ def cmd_parse(args):
 # ─── Subcommand: fetch-context ───────────────────────────────────────────────
 
 def cmd_fetch_context(args):
-    """Fetch recent Obsidian transactions and output JSON."""
-    existing = fetch_recent_obsidian_transactions(limit=200)
+    """Fetch merchant→category history from Obsidian and output JSON."""
+    merchants = fetch_merchant_categories()
 
     output = {
-        "existing_count": len(existing),
-        "transactions": existing,
+        "merchant_count": len(merchants),
+        "merchants": merchants,
     }
 
     print(json.dumps(output, indent=2, ensure_ascii=False))

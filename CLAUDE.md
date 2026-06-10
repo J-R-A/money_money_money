@@ -24,7 +24,7 @@ python expense_importer.py scan "<period>" [--instrument bank|credit_card] [--ac
 # Parse an Excel file → JSON transactions (instrument/account derived from path)
 python expense_importer.py parse "monthly_spend/bank/personal/03_26.xlsx"
 
-# Fetch up to 200 recent Obsidian transactions for classification context
+# Fetch deduplicated merchant→category history from all Obsidian notes
 python expense_importer.py fetch-context
 
 # Write a classified JSON file to Obsidian (deletes the JSON on success)
@@ -34,33 +34,45 @@ python expense_importer.py write "classified_bank_personal.json"
 ## Data Layout
 
 ```
-monthly_spend/           # input: Activobank exports (gitignored)
+monthly_spend/                                    # input: Activobank exports (gitignored)
   bank/
     personal/   *.xlsx
-    shared/     *.xlsx
+    shared/     *.xlsx  (also *_cr.xlsx for Pluxee meal card — merged into the same note)
   credit_card/
     personal/   *.xlsx
     shared/     *.xlsx
 
-~/repos/viajante_vault/Expenses/   # output: Obsidian notes
-  2026-03_Account_Personal.md
-  2026-03_Credit_Card_Shared.md
-  ...
+viajante_vault/02-Personal/Areas/PFM/
+  Expenses/                                       # output: monthly transaction notes
+    2026-03_Account_Personal.md
+    2026-03_Credit_Card_Shared.md
+    ...
+  Expenses Dashboard.md                           # DataviewJS dashboard (totals by account, 3-month rolling avg, top merchants)
 ```
 
 Each output note has YAML frontmatter (`period`, `instrument`, `account`) and a markdown table with one row per transaction (`date`, `name`, `amount`, `category`, `notes`). Re-running the same import appends only new rows; duplicates are skipped.
 
-## Slash Command
+## Slash Commands
 
-`/import-expenses <period> [filters]` runs the full import workflow (discover → parse → classify → write → report). Examples:
+| Command | What it does |
+|---|---|
+| `/import-expenses <period> [filters]` | Full import workflow: discover → parse → classify → write → report |
+| `/validate-expenses` | Scan all expense notes for invalid categories, suggest and apply fixes |
+| `/snapshot-portfolio` | Create a dated snapshot from Portfolio Tracker values |
+| `/snapshot-portfolio luisa` | Create a dated snapshot from Fundo Luísa values |
+| `/add-instrument <name>` | Add a new instrument to the Portfolio Tracker |
+| `/add-instrument luisa <name>` | Add a new instrument to Fundo Luísa |
+| `/remove-instrument <name>` | Archive or remove an instrument from the Portfolio Tracker |
+| `/remove-instrument luisa <name>` | Archive or remove an instrument from Fundo Luísa |
 
+Classification rules for `/import-expenses` live in `.claude/commands/import-expenses-categories.md`.
+
+`/import-expenses` examples:
 ```
 /import-expenses all accounts for March 2026
 /import-expenses bank only for 03_26
 /import-expenses personal credit card Feb 2026
 ```
-
-Classification rules live in `.windsurf/skills/import-expenses/categories.md`.
 
 ## Architecture
 
@@ -68,26 +80,28 @@ Classification rules live in `.windsurf/skills/import-expenses/categories.md`.
 
 1. **scan** → finds `.xlsx` files for a period
 2. **parse** → reads an `.xlsx` and returns normalized transactions (ISO dates, sign-normalized amounts)
-3. **fetch-context** → reads existing Obsidian notes and returns recent transactions for the classifier
+3. **fetch-context** → reads all Obsidian notes and returns a deduplicated merchant→category map for the classifier
 4. **write** → takes a `classified_transactions.json`, groups by month, deduplicates, and writes/appends monthly notes
 
-The classification step is intentionally external — performed by an AI agent reading `.windsurf/skills/import-expenses/categories.md`.
+The classification step is intentionally external — performed by an AI agent reading `.claude/commands/import-expenses-categories.md`.
 
 ### Key Behaviors
 
-- **Sign convention:** bank statements use negative = expense; credit card uses positive = expense. Both are normalized to positive amounts on output.
+- **Sign convention:** bank statements use negative = expense; credit card uses positive = expense. Pluxee meal card also uses negative = expense. All normalized to positive amounts on output.
+- **Pluxee meal card format (`*_cr.xlsx`):** detected by the presence of an `Estabelecimento` column. Merchant name is already clean. Top-ups (positive amounts) are filtered by the standard bank sign convention. These files live in `bank/shared/` and are written to the same monthly note as the regular bank/shared statement.
 - **Duplicate detection:** exact match on date + amount + name, checked against existing rows in the target monthly note.
-- **Skipped rows:** internal transfers and credit card payment rows (matched by Portuguese-language patterns) are filtered during parse and never written.
+- **Skipped rows:** credit card payment rows (matched by Portuguese-language patterns) are filtered during `parse`. Internal transfers (e.g. `TRF P/ Conta Casa`) are excluded by the agent via Custom Rules in `import-expenses-categories.md` and never appear in the classified JSON.
 - **Category fallback:** unrecognized categories are auto-corrected to `"Other"` with a note.
 - **Multi-month batches:** if a statement spans month boundaries, transactions are grouped and written into separate monthly notes.
+- **Date ordering:** rows within each monthly note are always sorted by date, including when new transactions are appended from a second source (e.g. meal card).
 
 ### Valid Categories
 
-`Housing`, `Utilities`, `Subscriptions — Productivity`, `Subscriptions — Entertainment`, `Groceries`, `Transport`, `Childcare`, `Eating out`, `Health`, `Shopping`, `Leisure & hobbies`, `Education`, `Other`
+`Housing`, `Utilities`, `Subscriptions — Productivity`, `Subscriptions — Entertainment`, `Groceries`, `Transport`, `Childcare`, `Eating out`, `Health & Care`, `Shopping`, `Leisure & hobbies`, `Education`, `Other`
 
 ## Environment Variables
 
 | Variable | Purpose | Default |
 |---|---|---|
 | `OBSIDIAN_VAULT_PATH` | Path to the Obsidian vault | `~/repos/viajante_vault` |
-| `OBSIDIAN_EXPENSES_FOLDER` | Subfolder inside the vault for expense notes | `Expenses` |
+| `OBSIDIAN_EXPENSES_FOLDER` | Subfolder inside the vault for expense notes | `02-Personal/Areas/PFM/Expenses` |
