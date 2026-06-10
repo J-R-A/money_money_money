@@ -238,6 +238,7 @@ def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
 
     in_transactions = False
     prev_balance = None
+    saldo_final = None
     transactions = []
 
     for line in lines:
@@ -256,6 +257,10 @@ def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
             continue
 
         if any(m in stripped for m in STOP_MARKERS):
+            if "SALDO FINAL" in stripped:
+                nums = NUMBER_RE.findall(stripped)
+                if nums:
+                    saldo_final = float(nums[-1].replace(" ", ""))
             break
         if any(m in stripped for m in SKIP_MARKERS):
             continue
@@ -294,6 +299,16 @@ def parse_pdf(file_path: str, instrument: str = "") -> list[dict]:
             "name": desc,
             "amount": round(amount, 2),
         })
+
+    if saldo_final is not None and prev_balance is not None:
+        if abs(saldo_final - prev_balance) > 0.01:
+            print(
+                f"  ⚠ Balance mismatch: last parsed balance €{prev_balance:.2f} "
+                f"≠ SALDO FINAL €{saldo_final:.2f}. Some transactions may be missing.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  ✓ Balance reconciled: €{saldo_final:.2f}", file=sys.stderr)
 
     return transactions
 
