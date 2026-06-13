@@ -56,7 +56,8 @@ Each output note has YAML frontmatter (`period`, `instrument`, `account`) and a 
 
 | Command | What it does |
 |---|---|
-| `/import-expenses <period> [filters]` | Full import workflow: discover → parse → classify → write → report |
+| `/import-expenses <period> [filters]` | Full import workflow: discover → parse → classify → write → regenerate summary → report |
+| `/generate-summary` | Regenerate the static `Expenses Summary.md` from all monthly notes |
 | `/validate-expenses` | Scan all expense notes for invalid categories, suggest and apply fixes |
 | `/snapshot-portfolio` | Create a dated snapshot from Portfolio Tracker values |
 | `/snapshot-portfolio luisa` | Create a dated snapshot from Fundo Luísa values |

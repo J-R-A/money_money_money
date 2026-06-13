@@ -79,7 +79,15 @@ For each classified JSON file:
 source money_env/bin/activate && python expense_importer.py write <classified_file.json>
 ```
 
-## Step 7 — Report
+## Step 7 — Regenerate summary
+
+```bash
+source money_env/bin/activate && python expense_importer.py generate-summary
+```
+
+This writes a static `Expenses Summary.md` to the vault with the same aggregations as the dashboard (monthly totals, rolling averages, top merchants). Always run this after writing so the summary stays in sync.
+
+## Step 8 — Report
 
 Give the user a combined summary:
 - Transactions **written**

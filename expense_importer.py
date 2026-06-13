@@ -525,6 +525,169 @@ def fetch_merchant_categories() -> list[dict]:
     return [{"name": name, "category": category} for name, category in seen.items()]
 
 
+def generate_expenses_summary() -> Path:
+    """Read all monthly notes and write a static Expenses Summary.md to the vault.
+
+    Mirrors the three sections of the DataviewJS dashboard:
+      1. Category totals by month (Personal / Shared)
+      2. 3-month rolling average (Personal / Shared)
+      3. Top merchant per category — last 3 months (Personal / Shared)
+    """
+    folder = _expenses_dir()
+    md_files = sorted(folder.glob("*.md"), key=lambda p: p.name)
+
+    month_totals: dict[str, dict[str, dict[str, float]]] = {}
+    all_txs: list[dict] = []
+
+    for md_file in md_files:
+        content = md_file.read_text(encoding="utf-8")
+        period = md_file.name[:7]  # YYYY-MM
+
+        account = "Personal"
+        fm = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+        if fm:
+            for line in fm.group(1).splitlines():
+                if line.startswith("account:"):
+                    account = line.split(":", 1)[1].strip()
+                    break
+
+        if period not in month_totals:
+            month_totals[period] = {
+                a: {c: 0.0 for c in VALID_CATEGORIES} for a in ["Personal", "Shared"]
+            }
+
+        for tx in _parse_markdown_table(content):
+            amount = tx.get("amount")
+            cat = tx.get("category", "")
+            if amount is None or cat not in VALID_CATEGORIES:
+                continue
+            month_totals[period][account][cat] = round(
+                month_totals[period][account][cat] + amount, 2
+            )
+            all_txs.append({"period": period, "account": account,
+                             "name": tx.get("name", ""), "amount": amount, "category": cat})
+
+    sorted_months = sorted(month_totals.keys(), reverse=True)
+    n = len(sorted_months)
+    oldest = sorted_months[-1] if sorted_months else "—"
+    newest = sorted_months[0] if sorted_months else "—"
+
+    grand_total = round(sum(
+        month_totals[m][a][c]
+        for m in sorted_months for a in ["Personal", "Shared"] for c in VALID_CATEGORIES
+    ), 2)
+    personal_total = round(sum(
+        month_totals[m]["Personal"][c] for m in sorted_months for c in VALID_CATEGORIES
+    ), 2)
+    shared_total = round(sum(
+        month_totals[m]["Shared"][c] for m in sorted_months for c in VALID_CATEGORIES
+    ), 2)
+
+    range_label = oldest if oldest == newest else f"{oldest} → {newest}"
+
+    def _row(cells: list) -> str:
+        return "| " + " | ".join(str(c) for c in cells) + " |"
+
+    def _sep(n_cols: int) -> str:
+        return "| " + " | ".join("---" for _ in range(n_cols)) + " |"
+
+    def _fmt(v: float) -> str:
+        return f"€{v:.2f}" if v > 0 else "—"
+
+    lines: list[str] = []
+    lines += [
+        "# 💸 Expenses Summary",
+        "",
+        f"> Generated {date.today().isoformat()}. Run `/generate-summary` to refresh.",
+        "",
+        f"**Total: €{grand_total:.2f}** · {range_label} · {n} month{'s' if n != 1 else ''}",
+        f"Personal: €{personal_total:.2f} · Shared: €{shared_total:.2f}",
+        "",
+        "---",
+        "",
+        "## 🗓 Category totals by month",
+        "",
+    ]
+
+    col_headers = ["Month"] + VALID_CATEGORIES + ["**Total**"]
+    for account in ["Personal", "Shared"]:
+        lines.append(f"### {account}")
+        lines.append(_row(col_headers))
+        lines.append(_sep(len(col_headers)))
+        for m in sorted_months:
+            vals = [month_totals[m][account][c] for c in VALID_CATEGORIES]
+            total = round(sum(vals), 2)
+            lines.append(_row([m] + [_fmt(v) for v in vals] + [f"**€{total:.2f}**"]))
+        lines.append("")
+
+    lines += ["---", "", "## 📈 3-month rolling average", ""]
+
+    avg_headers = ["Period"] + VALID_CATEGORIES + ["**Avg total**"]
+    for account in ["Personal", "Shared"]:
+        lines.append(f"### {account}")
+        lines.append(_row(avg_headers))
+        lines.append(_sep(len(avg_headers)))
+        if n < 3:
+            avgs = [round(sum(month_totals[m][account][c] for m in sorted_months) / n, 2)
+                    for c in VALID_CATEGORIES]
+            total_avg = round(sum(avgs), 2)
+            period_label = f"{oldest}–{newest} ({n}mo)"
+            lines.append(_row([period_label] + [_fmt(v) for v in avgs] + [f"**€{total_avg:.2f}**"]))
+        else:
+            for i in range(n - 2):
+                win = sorted_months[i:i + 3]
+                avgs = [round(sum(month_totals[m][account][c] for m in win) / 3, 2)
+                        for c in VALID_CATEGORIES]
+                total_avg = round(sum(avgs), 2)
+                lines.append(_row([f"{win[2]}–{win[0]}"] + [_fmt(v) for v in avgs] + [f"**€{total_avg:.2f}**"]))
+        lines.append("")
+
+    lines += ["---", "", "## 🏅 Top merchant per category", ""]
+
+    window3 = set(sorted_months[:3])
+    window3_label = f"{sorted_months[min(2, n - 1)]}–{sorted_months[0]}" if n > 1 else sorted_months[0]
+    lines.append(f"*Highest-spend merchant per category · {window3_label}*")
+    lines.append("")
+
+    def _clean_merchant(raw: str) -> str:
+        s = re.sub(r"^COMPRA\s+\d+\s+", "", raw, flags=re.IGNORECASE)
+        s = re.sub(r"^LEV ATM\s+\d+\s+", "ATM ", s, flags=re.IGNORECASE)
+        s = re.sub(r"^PAGSERV\s+", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"^DD\s+", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s+CONTACTLESS\s*$", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s{2,}", " ", s)
+        s = re.sub(r"\s+[\d/]{6,}\s*.*$", "", s)
+        return s.strip()
+
+    top_headers = ["Category", "Merchant", "3mo total", "Txns"]
+    for account in ["Personal", "Shared"]:
+        merchant_map: dict[str, dict[str, list]] = {}
+        for tx in all_txs:
+            if tx["period"] not in window3 or tx["account"] != account:
+                continue
+            merchant = _clean_merchant(tx["name"])
+            cat = tx["category"]
+            merchant_map.setdefault(cat, {}).setdefault(merchant, []).append(tx["amount"])
+
+        lines.append(f"### {account}")
+        lines.append(_row(top_headers))
+        lines.append(_sep(len(top_headers)))
+        for cat in VALID_CATEGORIES:
+            if cat not in merchant_map:
+                continue
+            top = max(
+                ({"name": name, "total": round(sum(amts), 2), "txns": len(amts)}
+                 for name, amts in merchant_map[cat].items()),
+                key=lambda m: m["total"],
+            )
+            lines.append(_row([cat, top["name"], f"€{top['total']:.2f}", top["txns"]]))
+        lines.append("")
+
+    output_path = OBSIDIAN_VAULT_PATH / "02-Personal/Areas/PFM/Expenses Summary.md"
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    return output_path
+
+
 def check_duplicate(
     existing_transactions: list[dict],
     tx_date_str: str,
@@ -760,6 +923,14 @@ def cmd_write(args):
     json_path.unlink()
 
 
+# ─── Subcommand: generate-summary ───────────────────────────────────────────
+
+def cmd_generate_summary(args):
+    """Write a static Expenses Summary.md to the vault."""
+    output_path = generate_expenses_summary()
+    print(f"✅ Summary written to {output_path}", file=sys.stderr)
+
+
 # ─── CLI ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -799,6 +970,12 @@ def main():
         help="Path to the JSON file with classified transactions",
     )
     p_write.set_defaults(func=cmd_write)
+
+    p_summary = subparsers.add_parser(
+        "generate-summary",
+        help="Write a static Expenses Summary.md to the vault",
+    )
+    p_summary.set_defaults(func=cmd_generate_summary)
 
     args = parser.parse_args()
     args.func(args)
